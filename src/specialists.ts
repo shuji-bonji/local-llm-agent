@@ -21,9 +21,12 @@ export interface SpecialistPreset {
   run: Pick<RunOptions, 'tools' | 'systemPrompt' | 'model'>;
 }
 
+// 「必ず裏取り」の強制は 26B がツールループに陥り recursion limit に達する (2026-07-03 実機)。
+// 裏取りは 1〜2 回に制限し、収束を最優先にする。
 const DOMAIN_QA_PROMPT =
   'あなたは自作 MCP ツール群 (EPSG 座標系 / RxJS) を根拠とするドメイン Q&A 専門エージェント。' +
-  '推測で答えず、必ずツールで裏取りしてから回答する。根拠が取れない場合はその旨を明示する。' +
+  '関連ツールを最大 2 回だけ呼んで裏取りし、結果が得られたら直ちに最終回答を書く。' +
+  '同じツールを繰り返し呼ばない。ツールで根拠が取れない場合は、その旨を明示して知識から簡潔に答える。' +
   '回答は日本語で簡潔に。';
 
 const TRANSLATION_PROMPT =
