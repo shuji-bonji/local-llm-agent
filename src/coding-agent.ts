@@ -197,11 +197,13 @@ export async function runCodingAgent(
   const { onStatus } = opts;
   const mode: ToolMode = opts.tools ?? 'auto';
   const { client, tools } = await loadTools(mode);
-  onStatus?.(
+  const toolSummary =
     tools.length > 0
       ? `ツール ${tools.length} 件を読み込み (mode=${mode}): ${tools.map((t) => t.name).join(', ')}`
-      : `ツール無し (mode=${mode}, 素の LLM コーディングモード)`,
-  );
+      : `ツール無し (mode=${mode}, 素の LLM コーディングモード)`;
+  // A2A の status-update は揮発するため、LaunchDaemon の error.log にも残す (bind の観測性)
+  console.error(`[coding-agent] ${toolSummary}`);
+  onStatus?.(toolSummary);
 
   try {
     const baseLlm = new ChatOpenAI({
