@@ -71,6 +71,12 @@ export interface RunOptions {
   onStatus?: (note: string) => void;
   /** ツール構成 (既定 'auto')。step1.5 計測は 'none' / 'lsp' を切替える */
   tools?: ToolMode;
+  /** system prompt の差し替え (specialist プリセット用。既定はコーディング専門) */
+  systemPrompt?: string;
+  /** モデルエイリアスの差し替え (既定 env MODEL_NAME → gemma-smart) */
+  model?: string;
+  /** 実行中中断 (orphan 対策: tasks/cancel や TTL から abort する) */
+  signal?: AbortSignal;
 }
 
 export type StdioServer = { transport: 'stdio'; command: string; args: string[] };
@@ -207,7 +213,7 @@ export async function runCodingAgent(
 
   try {
     const baseLlm = new ChatOpenAI({
-      modelName: process.env.MODEL_NAME ?? 'gemma-smart',
+      modelName: opts.model ?? process.env.MODEL_NAME ?? 'gemma-smart',
       openAIApiKey: process.env.OPENAI_API_KEY ?? 'dummy',
       configuration: { baseURL: process.env.OPENAI_BASE_URL },
       temperature: 0,
@@ -254,11 +260,16 @@ export async function runCodingAgent(
     const result = await graph.invoke(
       {
         messages: [
-          new SystemMessage(tools.length > 0 ? SYSTEM_PROMPT + TOOL_GUIDE : SYSTEM_PROMPT),
+          new SystemMessage(
+            (opts.systemPrompt ?? SYSTEM_PROMPT) + (tools.length > 0 ? TOOL_GUIDE : ''),
+          ),
           new HumanMessage(userText),
         ],
       },
-      { recursionLimit: Number(process.env.RECURSION_LIMIT ?? 12) },
+      {
+        recursionLimit: Number(process.env.RECURSION_LIMIT ?? 12),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      },
     );
 
     const rounds = result.messages.filter(

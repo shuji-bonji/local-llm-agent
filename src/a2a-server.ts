@@ -42,44 +42,39 @@ import {
   UserBuilder,
 } from '@a2a-js/sdk/server/express';
 import { runCodingAgent } from './coding-agent.js';
+import { SPECIALISTS, resolveSpecialist } from './specialists.js';
 
 const PORT = Number(process.env.A2A_PORT ?? 41241);
 const PUBLIC_URL = process.env.A2A_PUBLIC_URL ?? `http://localhost:${PORT}`;
 const JSONRPC_PATH = '/a2a/jsonrpc';
+// orphan 対策②: クライアントが接続を切っても走り続けるタスクを TTL で自動中断
+const TASK_TTL_MS = Number(process.env.A2A_TASK_TTL_MS ?? 600_000);
 
 // ---- Agent Card: 能力発見の入口 ----
 export const codingAgentCard: AgentCard = {
-  name: 'neko8-coding-agent',
+  name: 'neko8-agent',
   description:
-    'neko8 (M1 Pro) 上で動く UC-6 コーディング専門エージェント。gemma-smart を頭脳に、MCP ツールで根拠を調べつつコーディングタスクを自律実行する。',
+    'neko8 (M1 Pro) 上で動くローカル specialist 束ね (単一常駐・複数 skill)。' +
+    'message.metadata.skillId で coding-task / domain-qa / translation を選択 (未指定は coding-task)。',
   protocolVersion: '0.3.0',
-  version: '0.1.0',
+  version: '0.2.0',
   url: `${PUBLIC_URL}${JSONRPC_PATH}`,
   preferredTransport: 'JSONRPC',
   capabilities: { streaming: true, pushNotifications: false },
   defaultInputModes: ['text/plain'],
   defaultOutputModes: ['text/plain'],
-  skills: [
-    {
-      id: 'coding-task',
-      name: 'Coding task',
-      description:
-        'TypeScript / フロントエンド中心のコーディング支援。実装・リファクタ・調査・説明をゴール委譲で受け付ける。',
-      tags: ['coding', 'typescript', 'frontend'],
-      examples: [
-        'RxJS の switchMap と mergeMap の使い分けをコード付きで説明して',
-        'この関数を async/await にリファクタして',
-      ],
-    },
-  ],
+  skills: Object.values(SPECIALISTS).map((s) => s.skill),
 };
 
 // ---- 層2 → 層1 の接着: Task ライフサイクルを回しつつ runCodingAgent を起動 ----
 export class CodingAgentExecutor implements AgentExecutor {
   private cancelled = new Set<string>();
+  // orphan 対策①: 実行中タスクの AbortController。tasks/cancel や TTL からループを即中断する
+  private controllers = new Map<string, AbortController>();
 
   public cancelTask = async (taskId: string): Promise<void> => {
     this.cancelled.add(taskId);
+    this.controllers.get(taskId)?.abort();
   };
 
   public async execute(
@@ -133,11 +128,32 @@ export class CodingAgentExecutor implements AgentExecutor {
         final: false,
       } satisfies TaskStatusUpdateEvent);
 
-    working('working');
+    // 2.5 skillId → specialist プリセット解決 (未知の id は失敗させる)
+    let preset;
+    try {
+      preset = resolveSpecialist(userMessage.metadata?.skillId);
+    } catch (e) {
+      bus.publish(failed(taskId, contextId, e instanceof Error ? e.message : String(e)));
+      bus.finished();
+      return;
+    }
+
+    working(`working (skill=${preset.skill.id})`);
+
+    const controller = new AbortController();
+    this.controllers.set(taskId, controller);
+    const ttl = setTimeout(() => {
+      console.error(`[a2a] task ${taskId} が TTL ${TASK_TTL_MS}ms を超過 → abort (orphan 対策)`);
+      this.cancelTask(taskId);
+    }, TASK_TTL_MS);
 
     try {
       // 3. 層1 (自律ループ) を起動。進捗は status-update へ中継
-      const result = await runCodingAgent(userText, { onStatus: working });
+      const result = await runCodingAgent(userText, {
+        onStatus: working,
+        ...preset.run,
+        signal: controller.signal,
+      });
 
       if (this.cancelled.has(taskId)) {
         bus.publish({
@@ -170,15 +186,35 @@ export class CodingAgentExecutor implements AgentExecutor {
         taskId,
         contextId,
         status: { state: 'completed', timestamp: new Date().toISOString() },
-        metadata: { rounds: result.rounds, tools: result.tools, tokens: result.tokens },
+        metadata: {
+          skill: preset.skill.id,
+          rounds: result.rounds,
+          tools: result.tools,
+          tokens: result.tokens,
+        },
         final: true,
       } satisfies TaskStatusUpdateEvent);
       bus.finished();
     } catch (e) {
-      bus.publish(
-        failed(taskId, contextId, e instanceof Error ? e.message : String(e)),
-      );
+      // abort 起因 (tasks/cancel or TTL) は failed でなく canceled として畳む
+      if (this.cancelled.has(taskId)) {
+        bus.publish({
+          kind: 'status-update',
+          taskId,
+          contextId,
+          status: { state: 'canceled', timestamp: new Date().toISOString() },
+          final: true,
+        } satisfies TaskStatusUpdateEvent);
+        this.cancelled.delete(taskId);
+      } else {
+        bus.publish(
+          failed(taskId, contextId, e instanceof Error ? e.message : String(e)),
+        );
+      }
       bus.finished();
+    } finally {
+      clearTimeout(ttl);
+      this.controllers.delete(taskId);
     }
   }
 }
