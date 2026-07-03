@@ -8,9 +8,13 @@
  *
  * 設計メモ:
  *   - mcp-agent.ts (Phase 3) の手組み StateGraph (agent ⇄ tools) を再利用可能な関数に整理。
- *   - MCP ツールは「あれば使う」best-effort。rxjs-mcp の dist が存在すれば bind する。
- *     存在しなければツール無しの素の LLM コーディングエージェントとして動く
- *     (neko8 :4000 さえあれば最小構成で立ち上がる)。
+ *   - MCP ツールは 2 段構え:
+ *       (a) MCP_SERVERS が設定されていれば「明示列挙」(常用構成)。npm i -g した bin を
+ *           PATH 解決で spawn する (例: MCP_SERVERS="rxjs=rxjs-mcp,epsg=epsg-mcp")。
+ *           明示設定の失敗は例外で落とす = 黙って無効化しない。
+ *       (b) 未設定なら従来の best-effort (rxjs-mcp の dist があれば bind)。
+ *           無ければツール無しの素の LLM コーディングエージェントとして動く
+ *           (neko8 :4000 さえあれば最小構成で立ち上がる)。
  *   - step1.5 の lsp-mcp はここに MCP サーバを 1 個足すだけで接続できる差込口。
  */
 import { existsSync } from 'node:fs';
@@ -69,14 +73,52 @@ export interface RunOptions {
   tools?: ToolMode;
 }
 
-type StdioServer = { transport: 'stdio'; command: string; args: string[] };
+export type StdioServer = { transport: 'stdio'; command: string; args: string[] };
+
+/**
+ * MCP_SERVERS の値を stdio サーバ定義に変換する。
+ * 書式: "name=command [args...]" をカンマ区切りで列挙。
+ *   例: MCP_SERVERS="rxjs=rxjs-mcp,epsg=epsg-mcp"
+ *       MCP_SERVERS="rxjs=node /path/to/dist/index.js"
+ * command は PATH 解決される (npm i -g した bin をそのまま書ける)。
+ * 明示設定なので、書式不正は best-effort にせず例外で落とす (黙って無効化しない)。
+ */
+export function parseMcpServers(spec: string): Record<string, StdioServer> {
+  const servers: Record<string, StdioServer> = {};
+  for (const rawEntry of spec.split(',')) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf('=');
+    if (eq <= 0) {
+      throw new Error(
+        `MCP_SERVERS の書式不正: "${entry}" (期待: name=command [args...] のカンマ区切り)`,
+      );
+    }
+    const name = entry.slice(0, eq).trim();
+    const [command, ...args] = entry
+      .slice(eq + 1)
+      .trim()
+      .split(/\s+/);
+    if (!command) {
+      throw new Error(`MCP_SERVERS の "${name}" に command がありません`);
+    }
+    if (servers[name]) {
+      throw new Error(`MCP_SERVERS に "${name}" が重複しています`);
+    }
+    servers[name] = { transport: 'stdio', command, args };
+  }
+  if (Object.keys(servers).length === 0) {
+    throw new Error('MCP_SERVERS が空です (unset にするか name=command を列挙すること)');
+  }
+  return servers;
+}
 
 /**
  * モードに応じて MCP サーバを spawn し、bind 可能なツール一覧を返す。
  *  - 'none': 何も起動しない
  *  - 'lsp' : Serena (symbol-level LSP) を起動。LSP_PROJECT に対象リポジトリが必要
- *  - 'auto': rxjs-mcp を best-effort (dist があれば)
- * spawn できる実体が無ければツール無しで続行 (最小構成を壊さない)。
+ *  - 'auto': MCP_SERVERS があれば明示列挙 (失敗は例外)、無ければ rxjs-mcp を best-effort
+ * best-effort 側は spawn できる実体が無ければツール無しで続行 (最小構成を壊さない)。
  */
 async function loadTools(mode: ToolMode): Promise<{
   client: MultiServerMCPClient | null;
@@ -117,12 +159,18 @@ async function loadTools(mode: ToolMode): Promise<{
       process.env.LSP_TOOL_FILTER ??
       'list_dir,find_file,get_symbols_overview,find_symbol,find_referencing_symbols';
   } else {
-    // 'auto': 既存の best-effort (rxjs-mcp があれば)
-    const rxjsPath =
-      process.env.MCP_RXJS_PATH ??
-      resolve(homedir(), 'workspace/shuji-bonji/mcps/rxjs-mcp-server/dist/index.js');
-    if (existsSync(rxjsPath)) {
-      servers.rxjs = { transport: 'stdio', command: 'node', args: [rxjsPath] };
+    // 'auto': MCP_SERVERS があれば明示列挙 (常用構成・黙って無効化しない)
+    const spec = process.env.MCP_SERVERS?.trim();
+    if (spec) {
+      Object.assign(servers, parseMcpServers(spec));
+    } else {
+      // legacy best-effort (rxjs-mcp の dist があれば)。最小構成を壊さないための後方互換
+      const rxjsPath =
+        process.env.MCP_RXJS_PATH ??
+        resolve(homedir(), 'workspace/shuji-bonji/mcps/rxjs-mcp-server/dist/index.js');
+      if (existsSync(rxjsPath)) {
+        servers.rxjs = { transport: 'stdio', command: 'node', args: [rxjsPath] };
+      }
     }
     filter = process.env.TOOL_FILTER ?? 'all';
   }
